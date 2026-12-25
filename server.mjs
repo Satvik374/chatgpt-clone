@@ -404,8 +404,16 @@ function handleImageFile(req, res, name) {
 
 /* -------------------------------------------------------------------- static */
 function serveStatic(req, res) {
-  const url = new URL(req.url, "http://localhost");
-  let pathname = decodeURIComponent(url.pathname);
+  let pathname;
+  try {
+    const url = new URL(req.url, "http://localhost");
+    pathname = decodeURIComponent(url.pathname);
+  } catch (err) {
+    /* A malformed escape such as /%E0%A4%A must not throw out of the request handler. */
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad request");
+    return;
+  }
   if (pathname === "/") pathname = "/index.html";
   if (pathname === "/auth/login" || pathname === "/auth/signup") pathname = "/auth.html";
 
