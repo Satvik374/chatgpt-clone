@@ -55,6 +55,27 @@ function providerError(status, body) {
   });
 }
 
+/* The hosted API spends the provider key. Same-site proof stops drive-by
+   websites from borrowing it through a visitor's browser; it is not
+   authentication (a non-browser client can forge Origin), so put platform
+   access control in front of a public deployment you do not want strangers
+   spending on. Set ALLOW_CROSS_SITE_API=true only for a deliberate public API. */
+function sameSiteAllowed(request, env, requireProof) {
+  if (String(env.ALLOW_CROSS_SITE_API || "").toLowerCase() === "true") return true;
+  const url = new URL(request.url);
+  if (String(request.headers.get("sec-fetch-site") || "").toLowerCase() === "cross-site") return false;
+  for (const name of ["origin", "referer"]) {
+    const value = request.headers.get(name);
+    if (!value) continue;
+    try {
+      return new URL(value).host.toLowerCase() === url.host.toLowerCase();
+    } catch (err) {
+      return false;
+    }
+  }
+  return !requireProof;
+}
+
 async function handleChat(request, env) {
   if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
   if (!canCall(env)) return json(503, { error: "no_key" });
@@ -302,12 +323,17 @@ export default {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
-    if (pathname === "/api/chat") return handleChat(request, env);
-    if (pathname === "/api/images") return handleImages(request, env);
+    if (pathname === "/api/chat" || pathname === "/api/images") {
+      if (!sameSiteAllowed(request, env, true)) return json(403, { error: "forbidden" });
+      return pathname === "/api/chat" ? handleChat(request, env) : handleImages(request, env);
+    }
     if (pathname.startsWith("/api/images/")) {
       return handleImageFile(request, env, pathname.slice("/api/images/".length));
     }
-    if (pathname === "/api/config") return handleConfig(env);
+    if (pathname === "/api/config") {
+      if (!sameSiteAllowed(request, env, false)) return json(403, { error: "forbidden" });
+      return handleConfig(env);
+    }
     if (pathname.startsWith("/api/")) return json(404, { error: "not_found" });
 
     if (pathname === "/auth/login" || pathname === "/auth/signup") {

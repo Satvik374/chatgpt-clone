@@ -30,6 +30,12 @@ const chatModel = (process.env.OPENAI_MODEL || "gpt-4o-mini").trim();
 const imageModel = (process.env.OPENAI_IMAGE_MODEL || "").trim();
 const apiKey = (process.env.OPENAI_API_KEY || "").trim();
 const requireKey = String(process.env.OPENAI_REQUIRE_KEY || "").trim().toLowerCase() !== "false";
+/* The API spends the provider key, so it is local-only unless explicitly opened up.
+   HOST controls the bind address; ALLOW_REMOTE_API additionally lets non-loopback
+   browsers that prove same-site origin use /api/*. Neither is authentication:
+   anyone who can reach an opened-up server can spend the key. */
+const host = (process.env.HOST || "127.0.0.1").trim() || "127.0.0.1";
+const allowRemoteApi = String(process.env.ALLOW_REMOTE_API || "").trim().toLowerCase() === "true";
 const isLocalBase = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(baseUrl);
 const canCall = Boolean(apiKey) || !requireKey || isLocalBase;
 
@@ -88,9 +94,55 @@ const TYPES = {
   ".pdf": "application/pdf",
 };
 
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "same-origin",
+  "x-frame-options": "DENY",
+  "content-security-policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data: blob: https:; media-src 'self' data: blob:; font-src 'self' data:; " +
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+};
+
+function isLoopbackAddress(address) {
+  const addr = String(address || "").toLowerCase();
+  return addr === "::1" || addr.startsWith("127.") || addr.startsWith("::ffff:127.");
+}
+
+/* Browsers always send Origin on POST and Referer/Sec-Fetch-Site on fetch, so a
+   mismatched origin means a drive-by website is trying to borrow this server. */
+function sameSiteProof(req) {
+  const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (fetchSite === "cross-site") return "cross-site";
+  const hostHeader = String(req.headers.host || "").toLowerCase();
+  for (const name of ["origin", "referer"]) {
+    const value = req.headers[name];
+    if (!value) continue;
+    try {
+      return new URL(value).host.toLowerCase() === hostHeader ? "same-site" : "cross-site";
+    } catch (err) {
+      return "cross-site";
+    }
+  }
+  return "none";
+}
+
+function apiAccessAllowed(req) {
+  const proof = sameSiteProof(req);
+  if (proof === "cross-site") return false;
+  if (isLoopbackAddress(req.socket?.remoteAddress)) return true;
+  /* Remote use must be opted into and come from this site's own pages. */
+  return allowRemoteApi && proof === "same-site";
+}
+
 function sendJSON(res, status, payload) {
   const body = JSON.stringify(payload);
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "same-origin",
+  });
   res.end(body);
 }
 
@@ -376,7 +428,6 @@ function handleConfig(req, res) {
     model: chatModel,
     imageModel: imageModel || null,
     provider: host,
-    baseUrl,
     local: isLocalBase,
   });
 }
@@ -396,7 +447,11 @@ function handleImageFile(req, res, name) {
       sendJSON(res, 404, { error: "not_found" });
       return;
     }
-    res.writeHead(200, { "content-type": "image/png", "cache-control": "public, max-age=31536000, immutable" });
+    res.writeHead(200, {
+      "content-type": "image/png",
+      "cache-control": "public, max-age=31536000, immutable",
+      "x-content-type-options": "nosniff",
+    });
     if (req.method === "HEAD") res.end();
     else fs.createReadStream(target).pipe(res);
   });
@@ -404,6 +459,11 @@ function handleImageFile(req, res, name) {
 
 /* -------------------------------------------------------------------- static */
 function serveStatic(req, res) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
+    res.end("Method not allowed");
+    return;
+  }
   let pathname;
   try {
     const url = new URL(req.url, "http://localhost");
@@ -417,9 +477,28 @@ function serveStatic(req, res) {
   if (pathname === "/") pathname = "/index.html";
   if (pathname === "/auth/login" || pathname === "/auth/signup") pathname = "/auth.html";
 
+  /* Fail-closed allowlist: only the pages and assets the UI actually loads are
+     public. Everything else in the project root — .env with the provider key,
+     server.mjs, worker.js, tests, clones/ captures — is never served, even
+     though it sits next to the public files. */
+  const PUBLIC_FILES = new Set(["/index.html", "/auth.html", "/app.html"]);
+  const PUBLIC_DIRS = ["/css/", "/js/", "/assets/"];
+  const PUBLIC_EXTS = new Set([".css", ".js", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff2"]);
+  const segments = pathname.split("/");
+  const isPublic =
+    PUBLIC_FILES.has(pathname) ||
+    (PUBLIC_DIRS.some((dir) => pathname.startsWith(dir)) &&
+      PUBLIC_EXTS.has(path.extname(pathname).toLowerCase()) &&
+      segments.every((segment) => segment !== ".." && !segment.startsWith(".")));
+  if (!isPublic || pathname.includes("\\")) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
+    res.end("Not found");
+    return;
+  }
+
   const target = path.resolve(root, `.${pathname}`);
   if (!target.startsWith(root + path.sep)) {
-    res.writeHead(403);
+    res.writeHead(403, SECURITY_HEADERS);
     res.end("Forbidden");
     return;
   }
@@ -431,14 +510,23 @@ function serveStatic(req, res) {
       return;
     }
     const type = TYPES[path.extname(target).toLowerCase()] || "application/octet-stream";
-    res.writeHead(200, { "content-type": type, "cache-control": "no-store" });
-    fs.createReadStream(target).pipe(res);
+    res.writeHead(200, { "content-type": type, "cache-control": "no-store", ...SECURITY_HEADERS });
+    if (req.method === "HEAD") res.end();
+    else fs.createReadStream(target).pipe(res);
   });
 }
 
 /* -------------------------------------------------------------------- server */
 const server = http.createServer((req, res) => {
   const pathname = req.url ? req.url.split("?")[0] : "";
+
+  if (
+    (pathname === "/api/chat" || pathname === "/api/images" || pathname === "/api/config") &&
+    !apiAccessAllowed(req)
+  ) {
+    sendJSON(res, 403, { error: "forbidden" });
+    return;
+  }
 
   if (pathname === "/api/chat") {
     handleChat(req, res).catch(() => {
@@ -475,8 +563,8 @@ const server = http.createServer((req, res) => {
 });
 
 const port = Number(process.env.PORT) || 3000;
-server.listen(port, "0.0.0.0", () => {
-  console.log(`ChatGPT replica running at http://localhost:${port}`);
+server.listen(port, host, () => {
+  console.log(`ChatGPT replica running at http://${host}:${port}`);
   console.log(`Provider base URL: ${baseUrl}`);
   console.log(`Chat model: ${chatModel}${imageModel ? ` · image model: ${imageModel}` : " · image generation disabled (set OPENAI_IMAGE_MODEL)"}`);
   console.log(canCall ? "Replies enabled." : "Replies disabled: set OPENAI_API_KEY in .env (or OPENAI_REQUIRE_KEY=false for a keyless local server).");

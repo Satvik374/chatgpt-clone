@@ -35,7 +35,7 @@ function request(base, path) {
 async function startServer() {
   const port = await freePort();
   const child = spawn(process.execPath, [serverPath], {
-    env: { ...process.env, PORT: String(port), OPENAI_API_KEY: "", OPENAI_REQUIRE_KEY: "false" },
+    env: { ...process.env, PORT: String(port), OPENAI_API_KEY: "", OPENAI_REQUIRE_KEY: "false", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -96,7 +96,109 @@ test("path traversal attempts stay blocked", async () => {
   const { child, base } = await startServer();
   try {
     const escape = await request(base, "/..%2fserver.mjs");
-    assert.equal(escape.statusCode, 403);
+    /* The static allowlist answers 404 for anything not public, traversal included. */
+    assert.equal(escape.statusCode, 404);
+  } finally {
+    child.kill();
+  }
+});
+
+function requestWith(base, path, { method = "GET", headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(`${base}${path}`, { method, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () =>
+        resolve({
+          statusCode: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        })
+      );
+    });
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test("project files outside the public allowlist are never served", async () => {
+  const { child, base } = await startServer();
+  try {
+    for (const path of [
+      "/.env",
+      "/.env.example",
+      "/.gitignore",
+      "/server.mjs",
+      "/worker.js",
+      "/README.md",
+      "/deploy.json",
+      "/tests/server.test.mjs",
+      "/clones/chatgpt/DESIGN.md",
+      "/js/%2e%2e/server.mjs",
+      "/css/%2e%2e/.env",
+      "/data/images/anything.png",
+    ]) {
+      const res = await request(base, path);
+      assert.equal(res.statusCode, 404, `${path} should not be served`);
+      assert.doesNotMatch(res.body, /OPENAI_API_KEY/);
+    }
+
+    for (const path of ["/index.html", "/app.html", "/auth.html", "/css/app.css", "/js/app.js", "/assets/mark.svg"]) {
+      const res = await requestWith(base, path);
+      assert.equal(res.statusCode, 200, `${path} should stay public`);
+      assert.equal(res.headers["x-content-type-options"], "nosniff");
+      assert.match(res.headers["content-security-policy"] || "", /script-src 'self'/);
+    }
+  } finally {
+    child.kill();
+  }
+});
+
+test("cross-site browsers cannot spend the provider key through the API", async () => {
+  const { child, base } = await startServer();
+  try {
+    const payload = JSON.stringify({ messages: [{ role: "user", content: "hi" }] });
+    const crossSite = await requestWith(base, "/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: payload,
+    });
+    assert.equal(crossSite.statusCode, 403);
+
+    const fetchSite = await requestWith(base, "/api/images", {
+      method: "POST",
+      headers: { "content-type": "application/json", "sec-fetch-site": "cross-site" },
+      body: JSON.stringify({ prompt: "a cat" }),
+    });
+    assert.equal(fetchSite.statusCode, 403);
+
+    const crossConfig = await requestWith(base, "/api/config", {
+      headers: { origin: "https://evil.example" },
+    });
+    assert.equal(crossConfig.statusCode, 403);
+
+    /* Same-site requests pass the guard (the provider itself is unreachable in
+       this sandbox, so a 502/503 here still proves the guard let it through). */
+    const sameSite = await requestWith(base, "/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: payload,
+    });
+    assert.notEqual(sameSite.statusCode, 403);
+  } finally {
+    child.kill();
+  }
+});
+
+test("config does not expose the provider base URL", async () => {
+  const { child, base } = await startServer();
+  try {
+    const config = await request(base, "/api/config");
+    assert.equal(config.statusCode, 200);
+    const parsed = JSON.parse(config.body);
+    assert.equal("baseUrl" in parsed, false);
+    assert.equal(typeof parsed.provider, "string");
   } finally {
     child.kill();
   }

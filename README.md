@@ -34,11 +34,19 @@ OPENAI_MODEL=gpt-4o-mini
 OPENAI_IMAGE_MODEL=gpt-image-1   # leave empty to disable image generation
 OPENAI_REQUIRE_KEY=true          # false for a keyless local server
 PORT=3000
+HOST=127.0.0.1                   # bind address; the API is local-only by default
+# ALLOW_REMOTE_API=true          # let same-site browsers on other devices use the API
 ```
 
 Works with OpenAI, OpenRouter, Groq, Together, Ollama (`http://127.0.0.1:11434/v1`), LM Studio
 (`http://127.0.0.1:1234/v1`), vLLM and similar. The key stays on the server; the browser never sees it
-and `.env` is git-ignored.
+and `.env` is git-ignored. The static server only serves an allowlist (the three pages plus `css/`,
+`js/` and `assets/`) — `.env`, `server.mjs`, `worker.js`, tests and `clones/` captures are never
+served — and `/api/chat`, `/api/images` and `/api/config` only answer loopback or same-site
+requests, so a drive-by website cannot spend your key through your browser. The server binds
+`127.0.0.1` by default; set `HOST=0.0.0.0` plus `ALLOW_REMOTE_API=true` to use it from another
+device on your network, knowing anyone who can reach it can then spend the key (there is no
+server-side authentication).
 
 - `POST /api/chat` streams replies as server-sent events. It accepts `{ messages, system?, think? }`.
   Providers that ignore `stream` and answer with plain JSON are handled too.
@@ -59,7 +67,10 @@ cp -r css js assets dist/
 
 Deploy [deploy.json](deploy.json), then add `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`,
 `OPENAI_MODEL`, `OPENAI_IMAGE_MODEL`) under Sites → Secrets. The local `node server.mjs` flow above is
-unchanged.
+unchanged. The worker rejects cross-site and origin-less API calls, which stops drive-by websites,
+but it is not authentication: a public deployment can still be spent on by anyone who finds it, so
+put platform access control in front of it unless that is intended (`ALLOW_CROSS_SITE_API=true`
+disables the same-site check for a deliberate public API).
 
 ## Pages and behaviour
 
