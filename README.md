@@ -123,7 +123,9 @@ replies.
 ```
 index.html, auth.html, app.html   pages
 css/                              tokens, base, home, auth, app, pages
-js/                               content (all copy), icons (authored SVG), app, auth, pages
+js/                               content (all copy), icons (authored SVG), app, auth, pages,
+                                  markdown (escape-first renderer: tables, task lists,
+                                  strikethrough, code, links; unit-tested in tests/)
 server.mjs                        static server + streaming chat and image proxy
 assets/mark.svg                   authored brand mark / favicon
 data/images/                      generated images (git-ignored)

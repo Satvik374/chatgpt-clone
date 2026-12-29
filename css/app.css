@@ -426,6 +426,34 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.prose .md-table-wrap {
+  margin: 0 0 16px;
+  overflow-x: auto;
+}
+.prose table {
+  border-collapse: collapse;
+  font-size: 14.5px;
+  line-height: 22px;
+}
+.prose th,
+.prose td {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.prose th {
+  background: var(--surface-2);
+  font-weight: 600;
+}
+.prose li.task {
+  list-style: none;
+  margin-left: -24px;
+}
+.prose li.task input {
+  margin-right: 8px;
+  vertical-align: middle;
+}
 .notice {
   margin: 12px 0 0;
   padding: 12px 14px;
